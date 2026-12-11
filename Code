@@ -1,0 +1,244 @@
+#define BLYNK_TEMPLATE_ID   "YOUR_TEMPLATE_ID"
+#define BLYNK_TEMPLATE_NAME "Health Monitoring System"
+#define BLYNK_AUTH_TOKEN    "YOUR_AUTH_TOKEN"
+
+#include <ESP8266WiFi.h>
+#include <BlynkSimpleEsp8266.h>
+#include <Wire.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <MAX30100_PulseOximeter.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+char ssid[] = "YOUR_WIFI_NAME";
+char pass[] = "YOUR_WIFI_PASSWORD";
+
+#define ONE_WIRE_BUS D5
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDRESS 0x3C
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature tempSensor(&oneWire);
+
+PulseOximeter pox;
+BlynkTimer timer;
+
+float temperatureC = 0;
+float temperatureF = 0;
+float heartRate = 0;
+float spo2 = 0;
+
+bool maxInitialized = false;
+bool oledInitialized = false;
+bool temperatureValid = false;
+bool tempConversionPending = false;
+
+unsigned long tempRequestTime = 0;
+unsigned long lastTempCycle = 0;
+unsigned long lastDisplayUpdate = 0;
+unsigned long lastWiFiAttempt = 0;
+unsigned long lastBlynkAttempt = 0;
+
+void readTemperature() {
+  unsigned long now = millis();
+
+  if (!tempConversionPending && now - lastTempCycle >= 2000) {
+    tempSensor.requestTemperatures();
+    tempRequestTime = now;
+    lastTempCycle = now;
+    tempConversionPending = true;
+  }
+
+  if (tempConversionPending && now - tempRequestTime >= 750) {
+    float temp = tempSensor.getTempCByIndex(0);
+
+    if (temp != DEVICE_DISCONNECTED_C && temp > -55 && temp < 125) {
+      temperatureC = temp;
+      temperatureF = (temp * 9.0 / 5.0) + 32.0;
+      temperatureValid = true;
+    } else {
+      temperatureValid = false;
+    }
+
+    tempConversionPending = false;
+  }
+}
+
+void readPulseSensor() {
+  if (!maxInitialized) {
+    heartRate = 0;
+    spo2 = 0;
+    return;
+  }
+
+  float bpm = pox.getHeartRate();
+  float oxygen = pox.getSpO2();
+
+  if (bpm >= 30 && bpm <= 220) {
+    heartRate = bpm;
+  } else {
+    heartRate = 0;
+  }
+
+  if (oxygen >= 70 && oxygen <= 100) {
+    spo2 = oxygen;
+  } else {
+    spo2 = 0;
+  }
+}
+
+void sendToBlynk() {
+  if (!Blynk.connected()) return;
+
+  if (heartRate > 0) {
+    Blynk.virtualWrite(V0, heartRate);
+  }
+
+  if (spo2 > 0) {
+    Blynk.virtualWrite(V1, spo2);
+  }
+
+  if (temperatureValid) {
+    Blynk.virtualWrite(V2, temperatureF);
+  }
+}
+
+void updateOLED() {
+  if (!oledInitialized) return;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("HEALTH MONITOR");
+
+  display.drawLine(0, 11, 127, 11, SSD1306_WHITE);
+
+  display.setCursor(0, 16);
+  display.print("BPM: ");
+  if (heartRate > 0) display.print(heartRate, 1);
+  else display.print("--");
+
+  display.setCursor(0, 29);
+  display.print("SpO2: ");
+  if (spo2 > 0) {
+    display.print(spo2, 1);
+    display.print("%");
+  } else {
+    display.print("--");
+  }
+
+  display.setCursor(0, 42);
+  display.print("Temp: ");
+  if (temperatureValid) {
+    display.print(temperatureF, 1);
+    display.print(" F");
+  } else {
+    display.print("--");
+  }
+
+  display.setCursor(0, 55);
+
+  if (Blynk.connected()) {
+    display.print("Blynk: Connected");
+  } else if (WiFi.status() == WL_CONNECTED) {
+    display.print("WiFi OK / Blynk OFF");
+  } else {
+    display.print("WiFi: Connecting");
+  }
+
+  display.display();
+}
+
+void checkConnections() {
+  unsigned long now = millis();
+
+  if (WiFi.status() != WL_CONNECTED && now - lastWiFiAttempt >= 10000) {
+    lastWiFiAttempt = now;
+    WiFi.begin(ssid, pass);
+  }
+
+  if (WiFi.status() == WL_CONNECTED && !Blynk.connected() &&
+      now - lastBlynkAttempt >= 5000) {
+    lastBlynkAttempt = now;
+    Blynk.connect(500);
+  }
+
+  digitalWrite(LED_BUILTIN, Blynk.connected() ? LOW : HIGH);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, HIGH);
+
+  Wire.begin(D2, D1);
+  Wire.setClock(100000);
+
+  oledInitialized = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
+
+  if (oledInitialized) {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 20);
+    display.println("Initializing...");
+    display.display();
+  }
+
+  tempSensor.begin();
+  tempSensor.setResolution(12);
+  tempSensor.setWaitForConversion(false);
+
+  if (tempSensor.getDeviceCount() > 0) {
+    tempSensor.requestTemperatures();
+    tempRequestTime = millis();
+    lastTempCycle = millis();
+    tempConversionPending = true;
+  }
+
+  maxInitialized = pox.begin();
+
+  if (maxInitialized) {
+    pox.setIRLedCurrent(MAX30100_LED_CURR_7_6MA);
+    Serial.println("MAX30100 initialized");
+  } else {
+    Serial.println("MAX30100 NOT INITIALIZED");
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, pass);
+
+  Blynk.config(BLYNK_AUTH_TOKEN);
+
+  timer.setInterval(1000L, sendToBlynk);
+
+  Serial.println("Health Monitoring System Started");
+}
+
+void loop() {
+  if (maxInitialized) {
+    pox.update();
+  }
+
+  readTemperature();
+  readPulseSensor();
+  checkConnections();
+
+  if (Blynk.connected()) {
+    Blynk.run();
+  }
+
+  timer.run();
+
+  if (millis() - lastDisplayUpdate >= 500) {
+    lastDisplayUpdate = millis();
+    updateOLED();
+  }
+}
